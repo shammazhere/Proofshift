@@ -63,6 +63,7 @@ Rules:
 - Assert the correct behaviour. Never write an assertion that fails by design.
 - Follow the style, test runner and import paths of the project's existing tests.
 - Do not change any other file, do not fix the bug, do not commit, do not use the network.
+- Do not run the test suite yourself — ProofShift runs the test three times in Docker immediately after you finish. Write ${testPath} and stop.
 ${feedback ? `\n## Your previous attempt was rejected\n\n${feedback}\n` : ""}
 ## Bug report
 
@@ -90,7 +91,7 @@ export async function reproduce(ctx: Context, jobId: string): Promise<ReproduceR
     const { result: test } = await runStage(store, jobId, `reproduce:${attempt}:write`, async (): Promise<FailingTest | null> => {
       log(`[${jobId}] investigator: Tirion is writing a failing test (attempt ${attempt})`);
       await resetTo(dir, prepared.baseSha);
-      const session = await runTirion(config, dir, testTask(prepared, testPath, feedback));
+      const session = await runTirion(config, dir, testTask(prepared, testPath, feedback), { allowFailingCheck: true });
       const discarded = (await changedFiles(dir, prepared.baseSha)).filter((file) => file !== testPath);
       const file = join(dir, testPath);
       const content = existsSync(file) ? readFileSync(file, "utf8") : null;
