@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -41,11 +41,13 @@ export async function runQualityGate(config: Config, dir: string, branch?: strin
   let report: Map<string, string>;
   try {
     const reportFile = join(scratch, "report-task.txt");
+    const lcovFile = join(dir, "coverage", "lcov.info");
     const properties: Record<string, string> = {
       "sonar.host.url": hostUrl,
       "sonar.projectKey": projectKey,
       "sonar.projectBaseDir": dir,
       "sonar.scanner.metadataFilePath": reportFile,
+      ...(existsSync(lcovFile) ? { "sonar.javascript.lcov.reportPaths": "coverage/lcov.info", "sonar.coverage.exclusions": "**/*.test.ts,**/*.spec.ts,**/__tests__/**" } : {}),
       ...(organization ? { "sonar.organization": organization } : {}),
       ...(branch && config.sonar.analysis === "branch" ? { "sonar.branch.name": branch } : {})
     };
