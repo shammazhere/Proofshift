@@ -17,6 +17,7 @@
                     "cli":  "node src/index.ts",
                     "doctor":  "node src/index.ts doctor",
                     "status":  "node src/index.ts status",
+                    "report":  "node scripts/generate-report.ts data/proofshift.db runs/morning-report.html",
                     "typecheck":  "tsc --noEmit",
                     "test":  "vitest run"
                 },

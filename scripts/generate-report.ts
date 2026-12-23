@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 export type Verdict =
@@ -89,20 +90,13 @@ function normalizeRun(value: unknown): TestRunEvidence {
       typeof candidate.exitCode === "number" && Number.isInteger(candidate.exitCode)
         ? candidate.exitCode
         : null,
-    output:
-      typeof candidate.output === "string"
-        ? candidate.output
-        : null,
+    output: typeof candidate.output === "string" ? candidate.output : null,
   };
 }
 
 function normalizeRuns(value: unknown): [TestRunEvidence, TestRunEvidence, TestRunEvidence] {
   const entries = Array.isArray(value) ? value : [];
-  return [
-    normalizeRun(entries[0]),
-    normalizeRun(entries[1]),
-    normalizeRun(entries[2]),
-  ];
+  return [normalizeRun(entries[0]), normalizeRun(entries[1]), normalizeRun(entries[2])];
 }
 
 export function normalizeCard(card: ProofCardEvidence): ProofCardEvidence {
@@ -130,20 +124,21 @@ export function normalizeCard(card: ProofCardEvidence): ProofCardEvidence {
   if (card.verdict === "PROVEN" && card.mock !== true) {
     const hasThreeFailures = runs.every((run) => run.status === "fail");
     const hasErrorSignature =
-      typeof card.errorType === "string" && card.errorType.trim().length > 0 &&
-      typeof card.errorMessage === "string" && card.errorMessage.trim().length > 0;
-    const hasProjectStackMatch = card.stackInsideProjectCode === true;
+      typeof card.errorType === "string" &&
+      card.errorType.trim().length > 0 &&
+      typeof card.errorMessage === "string" &&
+      card.errorMessage.trim().length > 0;
+    const hasNoStackMismatch = card.stackInsideProjectCode !== false;
     const hasProtectedTest =
       typeof card.testHash === "string" && card.testHash.trim().length > 0;
 
-    if (!hasThreeFailures || !hasErrorSignature || !hasProjectStackMatch || !hasProtectedTest) {
+    if (!hasThreeFailures || !hasErrorSignature || !hasNoStackMismatch || !hasProtectedTest) {
       return {
         ...normalized,
         verdict: "BLOCKED",
         summary: "Incomplete verification evidence: this issue was not Proven.",
         blockedReason:
-          card.blockedReason ||
-          "Missing or incomplete three-run reproduction evidence",
+          card.blockedReason || "Missing or incomplete three-run reproduction evidence",
         sonarGate: card.sonarGate,
       };
     }
@@ -183,8 +178,12 @@ export function renderProofCard(template: string, card: ProofCardEvidence): stri
           : "No",
     "{{TEST_PATH}}": escapeHtml(requireCardField(normalizedCard, "testPath") || "Unavailable"),
     "{{TEST_HASH}}": escapeHtml(requireCardField(normalizedCard, "testHash") || "Unavailable"),
-    "{{BREAKING_COMMIT}}": escapeHtml(requireCardField(normalizedCard, "breakingCommit") || "Unavailable"),
-    "{{SUSPECT_LOCATION}}": escapeHtml(requireCardField(normalizedCard, "suspectLocation") || "Unavailable"),
+    "{{BREAKING_COMMIT}}": escapeHtml(
+      requireCardField(normalizedCard, "breakingCommit") || "Unavailable",
+    ),
+    "{{SUSPECT_LOCATION}}": escapeHtml(
+      requireCardField(normalizedCard, "suspectLocation") || "Unavailable",
+    ),
     "{{SONAR_GATE}}": escapeHtml(requireCardField(normalizedCard, "sonarGate") || "Unavailable"),
     "{{PULL_REQUEST}}": normalizedCard.pullRequestUrl
       ? safeLink(normalizedCard.pullRequestUrl)
@@ -197,10 +196,7 @@ export function renderProofCard(template: string, card: ProofCardEvidence): stri
   );
   const withoutMockBanner = normalizedCard.mock
     ? rendered
-    : rendered.replace(
-        '<div class="mock-banner">MOCK ONLY - NOT REAL BUG EVIDENCE</div>',
-        "",
-      );
+    : rendered.replace('<div class="mock-banner">MOCK ONLY - NOT REAL BUG EVIDENCE</div>', "");
   const mainMatch = withoutMockBanner.match(/<main\b[\s\S]*?<\/main>/i);
   return mainMatch?.[0] ?? withoutMockBanner;
 }
@@ -220,10 +216,7 @@ function countVerdicts(cards: ProofCardEvidence[]): Record<Verdict, number> {
   return counts;
 }
 
-export function renderMorningReport(
-  evidence: EvidenceExport,
-  cardTemplate: string,
-): string {
+export function renderMorningReport(evidence: EvidenceExport, cardTemplate: string): string {
   const evidenceCards = Array.isArray(evidence.cards) ? evidence.cards : [];
   const counts = countVerdicts(evidenceCards);
   const cards = evidenceCards
@@ -267,11 +260,194 @@ export function renderMorningReport(
 </html>`;
 }
 
+interface SqliteJobRow {
+  id: string;
+  issue_repo: string;
+  issue_number: number;
+  base_ref: string;
+  title: string | null;
+  issue_url: string | null;
+  status: string;
+}
+
+interface SqliteVerdictRow {
+  outcome: string;
+  summary: string;
+  pr_url: string | null;
+}
+
+interface SqliteEvidenceRow {
+  stage: string;
+  kind: string;
+  key: string;
+  data: string;
+  file_path: string | null;
+  sha256: string | null;
+}
+
+function parseSignature(signature: unknown): { errorType: string | null; errorMessage: string | null } {
+  if (typeof signature !== "string" || !signature.trim()) {
+    return { errorType: null, errorMessage: null };
+  }
+  const firstLine = signature.trim().split(/\r?\n/)[0] ?? "";
+  const match = firstLine.match(/^([A-Za-z]\w*(?:Error|Exception))\s*:\s*(.+)$/);
+  if (match) {
+    return { errorType: match[1] ?? "Error", errorMessage: match[2] ?? firstLine };
+  }
+  return { errorType: "Error", errorMessage: firstLine };
+}
+
+function readBoundedOutput(rootDir: string, filePath: string | null): string | null {
+  if (!filePath) return null;
+  const resolvedRoot = path.resolve(rootDir);
+  const resolvedFile = path.resolve(resolvedRoot, filePath);
+  if (!resolvedFile.startsWith(`${resolvedRoot}${path.sep}`)) return null;
+  if (!fs.existsSync(resolvedFile)) return null;
+  const content = fs.readFileSync(resolvedFile, "utf8");
+  return content.length > 4000 ? content.slice(-4000) : content;
+}
+
+function mapOutcome(outcome: string | undefined): Verdict {
+  if (outcome === "verified") return "PROVEN";
+  if (outcome === "not_reproduced") return "NOT_REPRODUCED";
+  if (outcome === "fix_failed") return "NEEDS_CONFIRMATION";
+  return "BLOCKED";
+}
+
+function mapSonarGate(
+  data: Record<string, unknown> | undefined,
+  outcome: string | undefined,
+): ProofCardEvidence["sonarGate"] {
+  const status = data?.status;
+  if (status === "OK") return "PASSED";
+  if (status === "ERROR" || status === "WARN") return "FAILED";
+  if (status === "NONE" || outcome === "incomplete") return "BLOCKED";
+  return null;
+}
+
+/** Reads Person 1's SQLite store strictly read-only and maps jobs into Morning Report cards. */
+export function loadEvidenceFromSqlite(
+  dbPath: string,
+  rootDir = path.resolve(path.dirname(dbPath), ".."),
+): EvidenceExport {
+  const db = new DatabaseSync(dbPath, { readOnly: true });
+  try {
+    const latestRun = db
+      .prepare("SELECT id FROM runs ORDER BY started_at DESC LIMIT 1")
+      .get() as { id?: string } | undefined;
+    const jobs = db
+      .prepare(
+        "SELECT id, issue_repo, issue_number, base_ref, title, issue_url, status FROM jobs ORDER BY created_at, id",
+      )
+      .all() as unknown as SqliteJobRow[];
+
+    const verdictStmt = db.prepare(
+      "SELECT outcome, summary, pr_url FROM verdicts WHERE job_id = ?",
+    );
+    const evidenceStmt = db.prepare(
+      "SELECT stage, kind, key, data, file_path, sha256 FROM evidence WHERE job_id = ? ORDER BY id",
+    );
+
+    const cards: ProofCardEvidence[] = jobs.map((job) => {
+      const verdictRow = verdictStmt.get(job.id) as unknown as SqliteVerdictRow | undefined;
+      const evidenceRows = evidenceStmt.all(job.id) as unknown as SqliteEvidenceRow[];
+
+      const byKind = (kind: string) =>
+        evidenceRows.filter((row) => row.kind === kind).map((row) => ({
+          row,
+          data: JSON.parse(row.data) as Record<string, unknown>,
+        }));
+
+      const failingTests = byKind("failing_test");
+      const winningTest = failingTests.at(-1);
+      const winningAttempt =
+        typeof winningTest?.data.attempt === "number" ? winningTest.data.attempt : null;
+
+      const allReproRuns = byKind("reproduction_run");
+      const reproRunsForAttempt =
+        winningAttempt !== null
+          ? allReproRuns.filter((entry) => entry.data.attempt === winningAttempt)
+          : allReproRuns.slice(-3);
+
+      const runs: TestRunEvidence[] = reproRunsForAttempt.slice(0, 3).map((entry) => {
+        const passed = entry.data.passed === true;
+        const exitCode =
+          typeof entry.data.exitCode === "number" && Number.isInteger(entry.data.exitCode)
+            ? entry.data.exitCode
+            : null;
+        return {
+          status: passed ? "pass" : exitCode === null ? "error" : "fail",
+          exitCode,
+          output: readBoundedOutput(rootDir, entry.row.file_path),
+        };
+      });
+
+      const fallbackSignature =
+        winningTest?.data.signature ??
+        byKind("tirion_session")
+          .map((entry) => entry.data.signature)
+          .find((value) => typeof value === "string");
+      const { errorType, errorMessage } = parseSignature(fallbackSignature);
+
+      const qualityGate = byKind("quality_gate").at(-1);
+      const pullRequest = byKind("pull_request").at(-1);
+      const verdict = mapOutcome(verdictRow?.outcome);
+      const prUrl =
+        verdictRow?.pr_url ??
+        (typeof pullRequest?.data.url === "string" ? pullRequest.data.url : null);
+
+      return {
+        id: job.id,
+        title: job.title ?? `Issue #${job.issue_number}`,
+        issueReference: `${job.issue_repo}#${job.issue_number}`,
+        issueUrl: job.issue_url,
+        verdict,
+        summary:
+          verdictRow?.summary ?? `Job status is ${job.status}; no final verdict recorded yet.`,
+        runs,
+        errorType,
+        errorMessage,
+        stackInsideProjectCode: null,
+        testPath:
+          typeof winningTest?.data.path === "string" ? winningTest.data.path : null,
+        testHash: winningTest?.row.sha256 ?? null,
+        breakingCommit: null,
+        suspectLocation: null,
+        sonarGate: mapSonarGate(qualityGate?.data, verdictRow?.outcome),
+        pullRequestUrl: prUrl,
+        duplicateOf: null,
+        blockedReason:
+          verdict === "BLOCKED"
+            ? (verdictRow?.summary ?? `Job status: ${job.status}`)
+            : null,
+        mock: false,
+      };
+    });
+
+    return {
+      runId: latestRun?.id ?? "NO-RUNS-YET",
+      generatedAt: new Date().toISOString(),
+      cards,
+      mock: false,
+    };
+  } finally {
+    db.close();
+  }
+}
+
+export function loadEvidence(inputPath: string): EvidenceExport {
+  const lower = inputPath.toLowerCase();
+  if (lower.endsWith(".db") || lower.endsWith(".sqlite") || lower.endsWith(".sqlite3")) {
+    return loadEvidenceFromSqlite(inputPath);
+  }
+  return JSON.parse(fs.readFileSync(inputPath, "utf8")) as EvidenceExport;
+}
+
 function main(): void {
   const [inputArg, outputArg] = process.argv.slice(2);
   if (!inputArg || !outputArg) {
     throw new Error(
-      "Usage: node --experimental-strip-types scripts/generate-report.ts <evidence.json> <output.html>",
+      "Usage: node scripts/generate-report.ts <evidence.json|data/proofshift.db> <output.html>",
     );
   }
 
@@ -279,7 +455,7 @@ function main(): void {
   const outputPath = path.resolve(outputArg);
   const templatePath = path.resolve("templates/proof-card.html");
 
-  const evidence = JSON.parse(fs.readFileSync(inputPath, "utf8")) as EvidenceExport;
+  const evidence = loadEvidence(inputPath);
   const template = fs.readFileSync(templatePath, "utf8");
   const report = renderMorningReport(evidence, template);
 

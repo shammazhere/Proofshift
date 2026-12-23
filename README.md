@@ -2,158 +2,116 @@
 
 **No Proof. No Ticket.**
 
-ProofShift is an evidence-first autonomous software engineering system designed to turn bug reports into reproducible evidence and carefully verified fix proposals. Human review remains mandatory before any change is merged.
+ProofShift is an evidence-first autonomous overnight engineer that turns GitHub bug reports into reproducible evidence and verified fixes—without allowing unproven code into a pull request. Human review and approval remain mandatory before any merge.
 
-> **Implementation status:** This repository currently contains a standalone HTML reporting prototype and mock data. The autonomous investigation and fix workflow described below is the project design, not an implemented capability in this checkout.
+## Non-Negotiables
 
-## Project overview
+1. **Evidence comes from running code, not LLM opinion.** A bug counts as reproduced only when a generated test fails across three runs with the same error signature.
+2. **Dual quality gate before any PR.** Candidate fixes must pass the target test suite in a clean clone *and* pass the real SonarQube Cloud quality gate.
+3. **Honest reporting.** Incomplete or failing checks are recorded as `incomplete`, `not_reproduced`, `fix_failed`, or `gate_failed`—confidence is never fabricated.
+4. **Checkpoint-level crash recovery.** Interrupted shifts resume from the last completed stage without repeating finished work.
+5. **Human-in-the-loop merge.** ProofShift opens draft pull requests only and has no merge call.
 
-Maintainers often receive more bug reports than they have time to investigate. A report may be incomplete, difficult to reproduce, or describe expected behavior that needs human judgement. ProofShift aims to reduce that investigation burden by asking its agents to produce evidence that developers can inspect and rerun—not just an AI-generated opinion.
+## Architecture
 
-The target users are maintainers and small software teams managing GitHub issue backlogs.
+Omega (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`) orchestrates three sequential workers with SQLite checkpoints and evidence persistence:
 
-## Problem statement
-
-A coding assistant can suggest a plausible fix without establishing that a reported bug exists, that a proposed test captures it, or that the change preserves existing behavior. Maintainers still have to reproduce the issue, validate the fix, and decide whether it is safe to merge.
-
-## Proposed solution
-
-For each configured bug report, ProofShift is designed to generate a regression test, execute it repeatedly in an isolated environment, and classify the outcome from observed results. For a sufficiently reproduced bug, it may locate the breaking change and propose a fix. An independent verification stage should run the tests and require the real SonarQube quality gate to pass before preparing a pull request.
-
-ProofShift does not merge changes automatically. A person reviews and approves any pull request.
-
-## How ProofShift works
-
-The planned end-to-end workflow is:
-
-1. **Ingest and interpret** an issue from a configured GitHub repository.
-2. **Generate a candidate reproduction test** with Tirion.
-3. **Run the test in a network-disabled Docker environment** and save outputs.
-4. **Evaluate evidence** across three runs, comparing the failures with the report and checking whether the stack points into project code.
-5. **Assign a verdict:** Proven, Needs confirmation, Not reproduced, Duplicate, or Blocked.
-6. **For a proven issue, propose a fix** on a separate branch without changing the protected reproduction test.
-7. **Independently verify the change** with the test suite and SonarQube quality gate.
-8. **Prepare a pull request only after verification passes**, then produce Proof Cards and a Morning Report.
-9. **Checkpoint work** so an interrupted run can resume without repeating completed steps.
-
-This workflow is planned. The current implementation does not yet execute these stages.
-
-## Key features
-
-### Present in this checkout
-
-- A responsive HTML Proof Card template for verdict and evidence fields.
-- A TypeScript command-line renderer that reads a JSON evidence export and generates a static Morning Report.
-- Summary counts for all five verdict categories.
-- Normalization for missing or malformed test-run entries; incomplete non-mock Proven records are downgraded to Blocked.
-- HTML escaping for displayed values and restricted link schemes.
-- A clearly labelled mock fixture covering all five verdicts.
-
-### Planned for the complete system
-
-- Configurable GitHub issue ingestion and duplicate handling.
-- Omega-orchestrated agent workflow and persisted handoffs.
-- Tirion-generated reproduction tests and fixes.
-- Network-disabled test execution.
-- Breaking-commit discovery and independent fix verification.
-- SonarQube Cloud quality-gate enforcement.
-- GitHub pull-request preparation.
-- SQLite persistence, checkpoints, and crash recovery.
-
-## System architecture
-
-The project specification describes three Omega workers, with the original five responsibilities represented as distinct stages:
-
-| Worker | Logical responsibilities |
-|---|---|
-| Investigator | Intake, Reproducer, and Skeptic |
-| Engineer | Fixer |
-| Verifier | Independent verification and Reporter output |
-
-The intended data path is:
+| Worker | Stages | Primary Tools |
+| --- | --- | --- |
+| **Investigator** (`src/workers/investigator.ts`) | `prepare`, `reproduce` | Omega + Tirion + Docker |
+| **Engineer** (`src/workers/engineer.ts`) | `fix` | Tirion CLI + Git |
+| **Verifier** (`src/workers/verifier.ts`) | `verify_tests`, `verify_quality`, `open_pr` | Docker + SonarQube Cloud + GitHub |
 
 ```text
-GitHub issues
-    -> Investigator: parse issue, generate test, collect reproduction evidence
-    -> Engineer: propose a fix for a sufficiently proven issue
-    -> Verifier: independently run tests and check the SonarQube gate
-    -> pull-request proposal and static report
+GitHub issue
+    -> Investigator: clone target commit, run baseline tests, ask Tirion for failing test, run 3x
+    -> Engineer: create proofshift/<job> branch, ask Tirion for minimal fix, test in sandbox
+    -> Verifier: fresh clone + install, byte-for-byte test check, full suite, SonarQube gate, draft PR
+    -> SQLite (data/proofshift.db) + evidence/ -> Morning Report & Proof Cards (scripts/generate-report.ts)
 ```
 
-SQLite checkpoints and evidence are intended to support recovery and reporting. This architecture is a design description; no Omega workers, GitHub integration, SQLite implementation, or live evidence pipeline are present in this checkout.
+## Tech Stack & Tools
 
-## Technology stack
+- **Runtime:** Node.js >= 22.18 (TypeScript executed natively via type stripping)
+- **Primary coding agent:** [Tirion](https://github.com/tirioncode/tirion) (`tirion --prompt`) — writes every reproduction test and candidate fix
+- **Supporting coding tool:** Claude Code (used during development/review alongside Tirion)
+- **Orchestration:** Omega (`@future-agi/omega-core`, `@future-agi/omega-sdk`, `@future-agi/omega-memory`)
+- **Verification & Isolation:** Docker (`--network=none`), Vitest, SonarQube Cloud (`@sonar/scan`), Node SQLite (`node:sqlite`)
 
-**Specified for the planned system:** TypeScript, Node.js 22.18 or later, Omega (`@future-agi/omega-core`, `@future-agi/omega-sdk`, and `@future-agi/omega-memory`), Tirion, SonarQube Cloud, Docker, Vitest, SQLite, and static HTML.
+## Prerequisites & Installation
 
-**Used by the current reporting prototype:** TypeScript executed with Node.js type stripping, Node.js built-in modules, JSON input, and HTML/CSS. No third-party project dependencies are declared.
+1. **Node.js >= 22.18** (e.g. `nvm install 24 && nvm use 24`)
+2. **Docker** running Linux containers (unless using `SANDBOX=local` for local testing)
+3. **Tirion CLI** installed and authenticated (`tirion auth login` / `tirion doctor`)
+4. **Install dependencies and create `.env`:**
 
-## Installation and prerequisites
-
-The repository does not currently include a `package.json`, lockfile, dependency installation script, or complete application entry point. Consequently, there is no project installation command yet.
-
-The report generator was run in this workspace with Node.js 25.9.0. The project specification targets Node.js 22.18 or later; execution on the minimum specified version has not been verified here.
-
-## Configuration and environment variables
-
-No `.env.example`, runtime configuration module, or environment variables are currently defined. GitHub, SonarQube, and model credentials will be required only when their planned integrations are implemented. Do not add credentials to mock fixtures or commit secrets.
-
-## How to run the project
-
-Run commands from the repository root.
-
-Generate the mock Morning Report:
-
-```sh
-node --experimental-strip-types scripts/generate-report.ts fixtures/mock-evidence.json runs/morning-report.html
+```bash
+npm install
+cp .env.example .env
 ```
 
-Run the report-generator tests:
+Fill in `.env` with your target fork (`TARGET_REPO`), GitHub token (`GITHUB_TOKEN`), SonarQube Cloud settings (`SONAR_ORGANIZATION`, `SONAR_PROJECT_KEY`, `SONAR_TOKEN`), and work queue (`ISSUES` or `ISSUE_LABEL`).
 
-```sh
-node --experimental-strip-types --test tests/generate-report.test.ts
+## Usage
+
+Check tools, Docker, GitHub access, and SonarQube connectivity:
+
+```bash
+npm run doctor
 ```
 
-The report command reads the supplied JSON export and the `templates/proof-card.html` template. The current fixture is synthetic preview data, not evidence from an actual repository or investigation.
+Analyse the unfixed target repository once so SonarQube can evaluate candidate fixes:
 
-## Example workflow
+```bash
+npm run cli -- baseline-scan
+```
 
-1. Use `fixtures/mock-evidence.json` as input.
-2. Run the report-generation command above.
-3. Open [`runs/morning-report.html`](runs/morning-report.html) in a browser.
-4. Confirm the five mock verdict examples and the prominent **MOCK ONLY** notices.
+Run one issue end-to-end (or resume it from checkpoints):
 
-The generator is currently a read-only JSON consumer. It does not read SQLite or create real issue evidence.
+```bash
+npm run cli -- run <issue-number>
+```
 
-## Demo and screenshots
+Retry an `incomplete` job, inspect verdicts, or start an unattended overnight shift:
 
-The generated [HTML report preview](runs/morning-report.html) is available in the repository and contains mock data only. No screenshots or recording of a live end-to-end workflow are currently available.
+```bash
+npm run cli -- retry <issue-number>
+npm run status
+npm start
+```
 
-## Current implementation status and limitations
+Generate the HTML Morning Report & Proof Cards from SQLite (or from the mock fixture):
 
-| Area | Status |
-|---|---|
-| Proof Card template | Implemented |
-| JSON-to-HTML Morning Report renderer | Implemented |
-| Five-verdict mock preview | Implemented; synthetic data only |
-| Report rendering tests | Implemented |
-| Real evidence export contract | Proposed; not confirmed by an application producer |
-| GitHub ingestion, Omega workers, Tirion calls, and Docker sandbox | Not implemented |
-| SQLite evidence storage and crash recovery | Not implemented |
-| Fix generation, independent verification, SonarQube, and pull requests | Not implemented |
-| Target repository reproduction | Pending; no target repository has been configured |
-| License file | Not present; license must be confirmed and added before release |
+```bash
+npm run report
+# or for the clearly labelled mock preview:
+node scripts/generate-report.ts fixtures/mock-evidence.json runs/morning-report.html
+```
 
-The current report generator should not be treated as a security boundary or as proof that an issue is real. Its mock fixture includes synthetic run results and gate labels for display testing; these are not actual test executions, SonarQube results, commits, or pull requests. The production evidence schema and read-only interface still need confirmation.
+## Development & Verification
 
-## Future enhancements
+```bash
+npm run typecheck
+npm test
+```
 
-Planned work includes the full issue-to-proof workflow, an agreed evidence export or read-only database interface, checkpointed recovery, configurable target repositories, and a real end-to-end demonstration. Optional algorithmic enhancements such as delta debugging, fault localization, advanced duplicate ranking, and mutation testing should follow only after the core workflow is stable.
+## Safety & Crash Recovery
 
-## Contributing
+- **Network-isolated test sandbox:** Target test suites run in Docker with networking disabled and without `.git` mounted.
+- **Prompt injection guardrails:** Untrusted issue bodies are written to a git-ignored task file (`.proofshift/TASK.md`), never passed directly as CLI flags.
+- **Protected files:** Fixes that modify tests, lockfiles, manifests, or tool configuration are rejected.
+- **Crash recovery:** Both Omega workflow checkpoints and per-stage SQLite results (`PRAGMA synchronous = FULL`) prevent repeating completed stages after a kill/restart. See [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md).
 
-Contributions should preserve the evidence-first principle: never present missing or incomplete verification as success, never label mock data as real, and never merge automatically. Keep credentials out of source control. The project is still under construction; runtime interfaces and contribution checks are not yet established.
+## Documentation
+
+- [Architecture & SQLite data contract](docs/ARCHITECTURE.md)
+- [Worker responsibilities](docs/AGENTS.md)
+- [Checkpoints & crash recovery](docs/CHECKPOINTS.md)
+- [Report integration contract](docs/PERSON2_INTEGRATION_CONTRACT.md)
+- [Target reproduction log](docs/REPRODUCTION.md)
+- [Demo script](docs/DEMO.md)
+- [Submission checklist](docs/SUBMISSION.md)
 
 ## License
 
-The implementation plan specifies MIT, but this checkout does not contain a `LICENSE` file. The applicable license is therefore not yet confirmed or included.
+MIT — see [LICENSE](LICENSE).

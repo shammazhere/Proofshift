@@ -1,15 +1,19 @@
-import assert from "node:assert/strict";
 import fs from "node:fs";
-import test from "node:test";
+import os from "node:os";
+import path from "node:path";
+import { expect, test } from "vitest";
 
 import {
+  loadEvidence,
+  loadEvidenceFromSqlite,
   normalizeCard,
-  renderProofCard,
   renderMorningReport,
-  type ProofCardEvidence,
+  renderProofCard,
   type EvidenceExport,
+  type ProofCardEvidence,
   type Verdict,
 } from "../scripts/generate-report.ts";
+import { Store } from "../src/lib/db.ts";
 
 const template = fs.readFileSync(
   new URL("../templates/proof-card.html", import.meta.url),
@@ -51,9 +55,9 @@ test("valid mock evidence renders with a clear mock banner", () => {
   ) as EvidenceExport;
   const report = renderMorningReport(evidence, template);
 
-  assert.match(report, /MOCK ONLY/);
-  assert.match(report, /MOCK-RUN-ONLY/);
-  assert.match(report, /Synthetic proven issue/);
+  expect(report).toMatch(/MOCK ONLY/);
+  expect(report).toMatch(/MOCK-RUN-ONLY/);
+  expect(report).toMatch(/Synthetic proven issue/);
 });
 
 test("all verdict types render in the Morning Report", () => {
@@ -75,41 +79,40 @@ test("all verdict types render in the Morning Report", () => {
 
   const report = renderMorningReport(evidence, template);
   for (const verdict of verdicts) {
-    assert.ok(report.includes(verdict.replaceAll("_", " ")));
+    expect(report).toContain(verdict.replaceAll("_", " "));
   }
-  assert.match(report, /MOCK ONLY/);
+  expect(report).toMatch(/MOCK ONLY/);
 });
 
 test("null runs are normalized to three unavailable runs", () => {
   const normalized = normalizeCard(card({ runs: null }));
-  assert.deepEqual(
-    normalized.runs?.map((run) => run.status),
-    ["not_run", "not_run", "not_run"],
-  );
+  expect(normalized.runs?.map((run) => run.status)).toEqual(["not_run", "not_run", "not_run"]);
 });
 
 test("missing runs are normalized to three unavailable runs", () => {
   const input = card();
   delete (input as Partial<ProofCardEvidence>).runs;
   const normalized = normalizeCard(input);
-  assert.equal(normalized.runs?.length, 3);
-  assert.ok(normalized.runs?.every((run) => run.status === "not_run"));
+  expect(normalized.runs?.length).toBe(3);
+  expect(normalized.runs?.every((run) => run.status === "not_run")).toBe(true);
 });
 
 test("empty runs are normalized to three unavailable runs", () => {
   const normalized = normalizeCard(card({ runs: [] }));
-  assert.equal(normalized.runs?.length, 3);
-  assert.ok(normalized.runs?.every((run) => run.status === "not_run"));
+  expect(normalized.runs?.length).toBe(3);
+  expect(normalized.runs?.every((run) => run.status === "not_run")).toBe(true);
 });
 
 test("fewer than three runs are padded", () => {
-  const normalized = normalizeCard(card({
-    runs: [{ status: "fail", exitCode: 1, output: "failure" }],
-  }));
-  assert.equal(normalized.runs?.length, 3);
-  assert.equal(normalized.runs?.[0].status, "fail");
-  assert.equal(normalized.runs?.[1].status, "not_run");
-  assert.equal(normalized.runs?.[2].status, "not_run");
+  const normalized = normalizeCard(
+    card({
+      runs: [{ status: "fail", exitCode: 1, output: "failure" }],
+    }),
+  );
+  expect(normalized.runs?.length).toBe(3);
+  expect(normalized.runs?.[0]?.status).toBe("fail");
+  expect(normalized.runs?.[1]?.status).toBe("not_run");
+  expect(normalized.runs?.[2]?.status).toBe("not_run");
 });
 
 test("malformed run entries are normalized safely", () => {
@@ -120,55 +123,65 @@ test("malformed run entries are normalized safely", () => {
     { status: "unexpected", exitCode: "one", output: 42 },
   ];
   const normalized = normalizeCard(malformed);
-  assert.ok(normalized.runs?.every((run) => run.status === "not_run"));
-  assert.ok(normalized.runs?.every((run) => run.exitCode === null));
-  assert.ok(normalized.runs?.every((run) => run.output === null));
+  expect(normalized.runs?.every((run) => run.status === "not_run")).toBe(true);
+  expect(normalized.runs?.every((run) => run.exitCode === null)).toBe(true);
+  expect(normalized.runs?.every((run) => run.output === null)).toBe(true);
 });
 
 test("failed test results remain visible", () => {
-  const html = renderProofCard(template, card({
-    verdict: "NEEDS_CONFIRMATION",
-    runs: [
-      { status: "fail", exitCode: 1, output: "failure" },
-      { status: "fail", exitCode: 1, output: "failure" },
-      { status: "fail", exitCode: 1, output: "failure" },
-    ],
-  }));
-  assert.equal((html.match(/Run [123]: FAIL/g) ?? []).length, 3);
+  const html = renderProofCard(
+    template,
+    card({
+      verdict: "NEEDS_CONFIRMATION",
+      runs: [
+        { status: "fail", exitCode: 1, output: "failure" },
+        { status: "fail", exitCode: 1, output: "failure" },
+        { status: "fail", exitCode: 1, output: "failure" },
+      ],
+    }),
+  );
+  expect((html.match(/Run [123]: FAIL/g) ?? []).length).toBe(3);
 });
 
 test("incomplete real PROVEN evidence is changed to BLOCKED", () => {
-  const normalized = normalizeCard(card({
-    verdict: "PROVEN",
-    mock: false,
-    runs: null,
-  }));
-  assert.equal(normalized.verdict, "BLOCKED");
-  assert.match(normalized.summary ?? "", /not Proven/i);
+  const normalized = normalizeCard(
+    card({
+      verdict: "PROVEN",
+      mock: false,
+      runs: null,
+    }),
+  );
+  expect(normalized.verdict).toBe("BLOCKED");
+  expect(normalized.summary).toMatch(/not Proven/i);
 });
 
 test("mock PROVEN evidence remains permitted for preview", () => {
-  const normalized = normalizeCard(card({
-    verdict: "PROVEN",
-    mock: true,
-    runs: null,
-  }));
-  assert.equal(normalized.verdict, "PROVEN");
+  const normalized = normalizeCard(
+    card({
+      verdict: "PROVEN",
+      mock: true,
+      runs: null,
+    }),
+  );
+  expect(normalized.verdict).toBe("PROVEN");
 });
 
 test("missing SonarQube result renders unavailable", () => {
   const html = renderProofCard(template, card({ verdict: "BLOCKED", sonarGate: null }));
-  assert.match(html, /Sonar gate[\s\S]*Unavailable/);
+  expect(html).toMatch(/Sonar gate[\s\S]*Unavailable/);
 });
 
 test("untrusted title and issue text are HTML escaped", () => {
-  const html = renderProofCard(template, card({
-    title: "<script>alert('title')</script>",
-    issueReference: "<img src=x onerror=alert(1)>",
-  }));
-  assert.ok(!html.includes("<script>alert"));
-  assert.ok(!html.includes("<img src=x"));
-  assert.match(html, /&lt;script&gt;/);
+  const html = renderProofCard(
+    template,
+    card({
+      title: "<script>alert('title')</script>",
+      issueReference: "<img src=x onerror=alert(1)>",
+    }),
+  );
+  expect(html).not.toContain("<script>alert");
+  expect(html).not.toContain("<img src=x");
+  expect(html).toContain("&lt;script&gt;");
 });
 
 test("missing evidence cards produce an empty honest report", () => {
@@ -179,13 +192,97 @@ test("missing evidence cards produce an empty honest report", () => {
     cards: null,
   };
   const report = renderMorningReport(evidence, template);
-  assert.match(report, /MOCK ONLY/);
-  assert.ok(!report.includes("<article>"));
+  expect(report).toMatch(/MOCK ONLY/);
+  expect(report).not.toContain("<article>");
 });
 
 test("unknown verdict values are converted to BLOCKED", () => {
   const unknown = card({ verdict: "UNKNOWN" as Verdict });
   const normalized = normalizeCard(unknown);
-  assert.equal(normalized.verdict, "BLOCKED");
-  assert.equal(normalized.blockedReason, "Unknown verdict value");
+  expect(normalized.verdict).toBe("BLOCKED");
+  expect(normalized.blockedReason).toBe("Unknown verdict value");
+});
+
+test("loads real evidence from Person 1 SQLite store without mock banner", () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "proofshift-report-"));
+  const dbPath = path.join(tmpDir, "data", "proofshift.db");
+  const evidenceDir = path.join(tmpDir, "evidence");
+  const store = new Store({ dbPath, rootDir: tmpDir, evidenceDir });
+
+  try {
+    store.startRun("shift-2026-12-23", "runs/shift.log", null);
+
+    const { job: verified } = store.enqueue("owner/repo", 209, "main");
+    store.setJobIssue(verified.id, "Crash on empty input", "https://github.com/owner/repo/issues/209");
+    store.setJobStatus(verified.id, "done");
+    for (let run = 1; run <= 3; run++) {
+      store.saveEvidence({
+        jobId: verified.id,
+        stage: "reproduce",
+        kind: "reproduction_run",
+        key: `reproduce-1-run-${run}`,
+        data: { attempt: 1, run, passed: false, exitCode: 1 },
+        file: { name: `reproduce-1-run-${run}.log`, content: "TypeError: Cannot read properties of undefined" },
+      });
+    }
+    store.saveEvidence({
+      jobId: verified.id,
+      stage: "reproduce",
+      kind: "failing_test",
+      key: "failing-test",
+      data: { path: "test/proofshift-issue-209.test.ts", attempt: 1, signature: "TypeError: Cannot read properties of undefined" },
+      file: { name: "failing-test.test.ts", content: "test('repro', () => {});" },
+    });
+    store.saveEvidence({
+      jobId: verified.id,
+      stage: "verify_quality",
+      kind: "quality_gate",
+      key: "quality-gate",
+      data: { passed: true, status: "OK", dashboardUrl: "https://sonarcloud.io/project/overview?id=test" },
+    });
+    store.setVerdict(verified.id, "verified", "Reproduced, fixed, and verified.", "https://github.com/owner/repo/pull/42");
+
+    const { job: gateFailed } = store.enqueue("owner/repo", 210, "main");
+    store.setJobIssue(gateFailed.id, "Gate failure", "https://github.com/owner/repo/issues/210");
+    store.setJobStatus(gateFailed.id, "done");
+    store.saveEvidence({
+      jobId: gateFailed.id,
+      stage: "verify_quality",
+      kind: "quality_gate",
+      key: "quality-gate",
+      data: { passed: false, status: "ERROR" },
+    });
+    store.setVerdict(gateFailed.id, "gate_failed", "Tests passed, but SonarQube failed.");
+
+    const { job: notReproduced } = store.enqueue("owner/repo", 211, "main");
+    store.setJobStatus(notReproduced.id, "done");
+    store.setVerdict(notReproduced.id, "not_reproduced", "Could not reproduce.");
+
+    const { job: fixFailed } = store.enqueue("owner/repo", 212, "main");
+    store.setJobStatus(fixFailed.id, "done");
+    store.setVerdict(fixFailed.id, "fix_failed", "Reproduced, no candidate fix passed.");
+
+    store.endRun("shift-2026-12-23", "finished");
+  } finally {
+    store.close();
+  }
+
+  try {
+    const exported = loadEvidenceFromSqlite(dbPath, tmpDir);
+    expect(exported.mock).toBe(false);
+    expect(exported.runId).toBe("shift-2026-12-23");
+    expect(exported.cards).toHaveLength(4);
+
+    const report = renderMorningReport(loadEvidence(dbPath), template);
+    expect(report).not.toContain("MOCK ONLY");
+    expect(report).toContain("Crash on empty input");
+    expect(report).toContain("https://github.com/owner/repo/pull/42");
+    expect(report).toContain("TypeError: Cannot read properties of undefined");
+    expect(report).toContain("PASSED");
+    expect(report).toContain("FAILED");
+    expect(report).toContain("NEEDS CONFIRMATION");
+    expect(report).toContain("NOT REPRODUCED");
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
