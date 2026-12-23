@@ -391,10 +391,36 @@ export function loadEvidenceFromSqlite(
 
       const qualityGate = byKind("quality_gate").at(-1);
       const pullRequest = byKind("pull_request").at(-1);
+      const baseline = byKind("baseline").at(-1);
+      const patch = byKind("patch").at(-1);
+      const verifyTarget = byKind("verification_run").find((entry) => entry.data.scope === "failing_test");
+      const verifySuite = byKind("verification_run").find((entry) => entry.data.scope === "full_suite");
       const verdict = mapOutcome(verdictRow?.outcome);
       const prUrl =
         verdictRow?.pr_url ??
         (typeof pullRequest?.data.url === "string" ? pullRequest.data.url : null);
+
+      const firstOutput = runs[0]?.output ?? "";
+      const stackMatch = firstOutput.match(/[❯>]\s*(?:\S+\s+)?((?:src|lib|packages)\/[^\s):]+:\d+:\d+)/);
+      const hasProjectStackFrame = stackMatch ? !stackMatch[1]?.includes("node_modules") : null;
+      const patchFiles = Array.isArray(patch?.data.files)
+        ? patch.data.files.filter((file): file is string => typeof file === "string")
+        : [];
+      const baseCommit =
+        typeof winningTest?.data.commit === "string"
+          ? winningTest.data.commit.slice(0, 10)
+          : typeof baseline?.data.commit === "string"
+            ? baseline.data.commit.slice(0, 10)
+            : job.base_ref;
+      const suspectLocation =
+        patchFiles.length > 0
+          ? patchFiles.join(", ")
+          : stackMatch?.[1] ?? null;
+
+      const verifyNote =
+        verifyTarget?.data.passed === true && verifySuite?.data.passed === true
+          ? " Clean-clone verification: failing test PASS, full suite PASS."
+          : "";
 
       return {
         id: job.id,
@@ -402,17 +428,16 @@ export function loadEvidenceFromSqlite(
         issueReference: `${job.issue_repo}#${job.issue_number}`,
         issueUrl: job.issue_url,
         verdict,
-        summary:
-          verdictRow?.summary ?? `Job status is ${job.status}; no final verdict recorded yet.`,
+        summary: `${verdictRow?.summary ?? `Job status is ${job.status}; no final verdict recorded yet.`}${verifyNote}`,
         runs,
         errorType,
         errorMessage,
-        stackInsideProjectCode: null,
+        stackInsideProjectCode: hasProjectStackFrame,
         testPath:
           typeof winningTest?.data.path === "string" ? winningTest.data.path : null,
         testHash: winningTest?.row.sha256 ?? null,
-        breakingCommit: null,
-        suspectLocation: null,
+        breakingCommit: baseCommit,
+        suspectLocation,
         sonarGate: mapSonarGate(qualityGate?.data, verdictRow?.outcome),
         pullRequestUrl: prUrl,
         duplicateOf: null,
@@ -425,7 +450,7 @@ export function loadEvidenceFromSqlite(
     });
 
     return {
-      runId: latestRun?.id ?? "NO-RUNS-YET",
+      runId: latestRun?.id ?? (jobs.length > 0 ? `manual (${jobs.length} job${jobs.length === 1 ? "" : "s"})` : "NO-RUNS-YET"),
       generatedAt: new Date().toISOString(),
       cards,
       mock: false,
